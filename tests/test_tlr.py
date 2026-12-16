@@ -154,6 +154,78 @@ class TestStreamParsing(unittest.TestCase):
     def test_missing_stream_data_is_empty_not_crash(self):
         self.assertEqual(tlr._streams_from_pull_data({}), [])
 
+    def test_audio_only_payload_is_refused_unless_requested(self):
+        pull = {
+            "stream_data": json.dumps(
+                {
+                    "data": {
+                        "ao": {
+                            "main": {
+                                "flv": "https://cdn.example/audio.flv?only_audio=1",
+                                "sdk_params": json.dumps({"vbitrate": 0}),
+                            }
+                        }
+                    }
+                }
+            )
+        }
+        streams = tlr._streams_from_pull_data(pull)
+        with self.assertRaises(tlr.TlrError) as ctx:
+            tlr.Config().pick(streams)
+        self.assertIn("audio-only", str(ctx.exception))
+        picked = tlr.Config(audio_only=True).pick(streams)
+        self.assertFalse(picked.is_video)
+
+    def test_codec_parsed_and_h264_preferred_over_h265(self):
+        pull = {
+            "stream_data": json.dumps(
+                {
+                    "data": {
+                        "uhd": {
+                            "main": {
+                                "flv": "https://cdn.example/uhd_h265.flv",
+                                "sdk_params": json.dumps(
+                                    {"resolution": "1280x720", "vbitrate": 3000000, "VCodec": "h265"}
+                                ),
+                            }
+                        },
+                        "hd": {
+                            "main": {
+                                "flv": "https://cdn.example/hd_h264.flv",
+                                "sdk_params": json.dumps(
+                                    {"resolution": "1280x720", "vbitrate": 1800000, "VCodec": "h264"}
+                                ),
+                            }
+                        },
+                    }
+                }
+            )
+        }
+        streams = tlr._streams_from_pull_data(pull)
+        self.assertEqual(streams[0].codec, "h265")  # higher bitrate sorts first
+        picked = tlr.Config(quality="best").pick(streams)
+        self.assertEqual(picked.codec, "h264")
+        self.assertIn("hd_h264", picked.url)
+
+    def test_video_without_resolution_is_still_video(self):
+        pull = {
+            "stream_data": json.dumps(
+                {
+                    "data": {
+                        "hd": {
+                            "main": {
+                                "flv": "https://cdn.example/hd.flv",
+                                "sdk_params": json.dumps({"vbitrate": 1800000, "VCodec": "h264"}),
+                            }
+                        }
+                    }
+                }
+            )
+        }
+        streams = tlr._streams_from_pull_data(pull)
+        self.assertTrue(streams[0].is_video)
+        self.assertEqual(tlr.Config().pick(streams).url, "https://cdn.example/hd.flv")
+
 
 # --------------------------------------------------------------------------- #
 # http guards (the JSONDecodeError bug class)
@@ -183,6 +255,19 @@ class _FakeOpener:
         return _FakeResponse(self.body)
 
 
+class _SeqOpener:
+    """Returns one scripted body per request."""
+
+    def __init__(self, bodies: list[bytes]):
+        self.bodies = list(bodies)
+        self.calls = 0
+
+    def open(self, req, timeout=None):
+        body = self.bodies[min(self.calls, len(self.bodies) - 1)]
+        self.calls += 1
+        return _FakeResponse(body)
+
+
 class TestHttpGuards(unittest.TestCase):
     def test_html_instead_of_json_is_retryable(self):
         http = tlr.Http()
@@ -196,6 +281,28 @@ class TestHttpGuards(unittest.TestCase):
                                   )  # truncated body
         with self.assertRaises(tlr.Retryable):
             http.get_json("https://x.test/api", tries=1)
+
+    def test_bad_json_is_retried_then_succeeds(self):
+        import unittest.mock
+
+        http = tlr.Http()
+        opener = _SeqOpener([b"<html>Please wait</html>", b'{"ok": true}'])
+        http.opener = opener
+        with unittest.mock.patch.object(tlr.time, "sleep"):
+            data = http.get_json("https://x.test/api", tries=3)
+        self.assertEqual(data, {"ok": True})
+        self.assertEqual(opener.calls, 2)
+
+    def test_truncated_json_is_retried_then_succeeds(self):
+        import unittest.mock
+
+        http = tlr.Http()
+        opener = _SeqOpener([b'{"data": ', b'{"data": {"status": 2}}'])
+        http.opener = opener
+        with unittest.mock.patch.object(tlr.time, "sleep"):
+            data = http.get_json("https://x.test/api", tries=3)
+        self.assertEqual(data, {"data": {"status": 2}})
+        self.assertEqual(opener.calls, 2)
 
     def test_empty_body_is_retryable(self):
         http = tlr.Http()
@@ -294,6 +401,13 @@ class TestResolver(unittest.TestCase):
         with self.assertRaises(tlr.TlrError):
             tlr.Resolver(FakeHttp({})).resolve(None, None, None)
 
+    def test_signing_service_outage_is_retryable_not_blocked(self):
+        http = FakeHttp({"/tiktok/room/api/sign": ("raise", tlr.Retryable("non-JSON response"))})
+        with self.assertRaises(tlr.Retryable) as ctx:
+            tlr.Resolver(http)._from_signed("someone")
+        self.assertNotIsInstance(ctx.exception, tlr.Blocked)
+        self.assertIn("non-JSON", str(ctx.exception))
+
 
 # --------------------------------------------------------------------------- #
 # recording: stall / reconnect / finalise
@@ -340,6 +454,59 @@ class FakeCDN:
                     time.sleep(30)
                 else:
                     self.wfile.write(outer.payload)
+
+            do_HEAD = do_GET
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *a):
+        self.server.shutdown()
+        self.server.server_close()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.port}/stream.ts"
+
+
+class FakePauseCDN:
+    """Serves a TS file, pausing mid-body: the stream stalls and recovers."""
+
+    def __init__(self, payload: bytes, pause: float = 1.5, split: float = 0.5,
+                 tail_hold: float = 1.2):
+        self.payload = payload
+        self.pause = pause
+        self.split = split
+        self.tail_hold = tail_hold
+        self.hits = 0
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                outer.hits += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp2t")
+                self.send_header("Content-Length", str(len(outer.payload)))
+                self.end_headers()
+                cut = int(len(outer.payload) * outer.split)
+                self.wfile.write(outer.payload[:cut])
+                self.wfile.flush()
+                time.sleep(outer.pause)
+                mid = cut + (len(outer.payload) - cut) // 2
+                self.wfile.write(outer.payload[cut:mid])
+                self.wfile.flush()
+                # keep ffmpeg running briefly so the resume is observable
+                time.sleep(outer.tail_hold)
+                self.wfile.write(outer.payload[mid:])
+                self.wfile.flush()
 
             do_HEAD = do_GET
 
@@ -436,6 +603,103 @@ class TestRecording(unittest.TestCase):
             bad = out / "bad.ts"
             bad.write_bytes(b"\x00" * 100)
             self.assertFalse(tlr.remux("ffmpeg", bad, out / "bad.mp4", None, False))
+
+    def test_long_connection_resets_reconnect_budget(self):
+        import unittest.mock
+
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            stream = tlr.Stream(url="http://127.0.0.1:9/none.flv", label="hd",
+                                bitrate=1, resolution="", is_video=True)
+            live = tlr.Live(user="fake", room_id="1", streams=[stream])
+            cfg = self._cfg(out, max_reconnects=2, reconnect_on_close=False)
+            rec = tlr.Recording(cfg, live, stream, out)
+            # two quick failures, one long connection, two quick failures, end.
+            # Without the reset the budget of 2 is spent at the long connection.
+            plan = [0.2, 0.2, 6.0, 0.2, 0.2, None]
+            clock = [0.0]
+            calls = []
+            sleeps = []
+            errors = []
+
+            def fake_monotonic():
+                return clock[0]
+
+            def fake_segment(_self, index):
+                calls.append(index)
+                duration = plan[len(calls) - 1]
+                if duration is None:
+                    return False, "ended"
+                clock[0] += duration
+                return True, "test"
+
+            def fake_sleep(seconds):
+                sleeps.append(seconds)
+
+            with unittest.mock.patch.object(tlr.time, "monotonic", fake_monotonic), \
+                 unittest.mock.patch.object(tlr.time, "sleep", fake_sleep), \
+                 unittest.mock.patch.object(tlr.Recording, "_segment", fake_segment), \
+                 unittest.mock.patch.object(tlr.Recording, "_finalise", return_value=None), \
+                 unittest.mock.patch.object(tlr.Resolver, "resolve",
+                                           side_effect=tlr.Retryable("stub")), \
+                 unittest.mock.patch.object(tlr.Log, "error",
+                                           side_effect=lambda m: errors.append(m)):
+                rec.run()
+
+        self.assertEqual(len(calls), 6)
+        self.assertFalse(any("giving up" in m for m in errors))
+        # streak 1 -> 2 s, streak 2 -> 4 s, long connection -> no wait,
+        # streak restarts at 1 -> 2 s, streak 2 -> 4 s
+        self.assertEqual(sleeps, [2, 4, 0, 2, 4])
+
+    def test_h265_stream_warns_on_old_ffmpeg(self):
+        import unittest.mock
+
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            stream = tlr.Stream(url="http://127.0.0.1:9/x.flv", label="hd",
+                                bitrate=1, resolution="720x1280", is_video=True, codec="h265")
+            live = tlr.Live(user="fake", room_id="1", streams=[stream])
+            for major, expect_warning in ((7, True), (8, False)):
+                rec = tlr.Recording(self._cfg(out, max_reconnects=0), live, stream, out)
+                warnings = []
+                with unittest.mock.patch.object(tlr, "ffmpeg_major_version", return_value=major), \
+                     unittest.mock.patch.object(tlr.Recording, "_segment",
+                                               return_value=(False, "ended")), \
+                     unittest.mock.patch.object(tlr.Recording, "_finalise", return_value=None), \
+                     unittest.mock.patch.object(tlr.Log, "warn",
+                                               side_effect=lambda m: warnings.append(m)):
+                    rec.run()
+                hit = any("H.265" in w and str(major) in w for w in warnings)
+                self.assertEqual(hit, expect_warning, f"ffmpeg {major}: {warnings}")
+
+    def test_recovered_stall_is_logged(self):
+        import unittest.mock
+
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            # 20 s of stream: enough data that ffmpeg writes steadily, so the
+            # 1.5 s pause in the middle is visible as a gap in the file size.
+            long_ts = make_ts(out / "source.ts", 20)
+            messages = []
+            with FakePauseCDN(long_ts.read_bytes()) as cdn:
+                stream = tlr.Stream(url=cdn.url, label="hd", bitrate=1,
+                                    resolution="320x240", is_video=True)
+                live = tlr.Live(user="fake", room_id="1", streams=[stream])
+                with unittest.mock.patch.object(tlr, "STALL_LOG_SECONDS", 0.5), \
+                     unittest.mock.patch.object(tlr.Log, "info",
+                                               side_effect=lambda m: messages.append(m)):
+                    rec = tlr.Recording(
+                        self._cfg(out, stall_timeout=15, max_reconnects=0), live, stream, out
+                    )
+                    result = rec.run()
+
+            self.assertIsNotNone(result)
+            self.assertEqual(cdn.hits, 1)
+            self.assertTrue(
+                any("then the stream resumed" in m for m in messages),
+                f"no recovered-stall log in {messages}",
+            )
 
 
 # --------------------------------------------------------------------------- #

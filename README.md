@@ -22,13 +22,13 @@ The most common open issues and what is different here:
 | "everyone is online" | `check_alive` is trusted | the stream URL is probed for real bytes before recording starts |
 | Recorder hangs and never stops | download without timeout, live check only after the connection drops | `-rw_timeout` + size watchdog + live check every 30 s |
 | Bitrate ~1000 kbps, quality loss | `-bitrate` forces a re-encode | `-c copy` into MPEG-TS, original bitrate preserved |
-| File is audio-only | quality selection picks up the `ao` stream | audio variants are filtered out |
+| File is audio-only | quality selection picks up the `ao` stream | audio variants are filtered out; a live that only delivers audio is refused unless `--audio-only` is set |
 | Crash without MP4, endless loop on Ctrl-C | conversion in the error path, multiprocessing | Ctrl-C stops cleanly, the TS file stays if the remux fails |
 
 ## Requirements
 
 * Python 3.9+ (no packages needed)
-* `ffmpeg` in `PATH` (tested with 7.1)
+* `ffmpeg` in `PATH` (tested with 7.1). H.265 lives need FFmpeg 8.0+ — see [Limits](#limits)
 
 ```bash
 sudo apt install ffmpeg        # Debian/Ubuntu
@@ -198,10 +198,11 @@ journalctl -u tlr@someaccount -f
 python3 -m unittest discover -s tests -v
 ```
 
-28 tests, no network required: parsing/quality selection, HTTP guards (HTML instead of JSON, broken JSON, empty body), resolver paths (offline, unknown, WAF fallback), CLI, cookies — and a local fake CDN that stalls after 55 % of the data to prove stall detection and reconnect.
+44 tests, no network required: parsing/quality selection (including audio-only refusal, H.264/H.265 preference), HTTP guards (HTML instead of JSON, broken JSON that is retried, empty body), resolver paths (offline, unknown, WAF fallback), CLI, cookies — and local fake CDNs that stall/close mid-stream to prove stall detection, recovered-stall logging and the reconnect budget.
 
 ## Limits
 
+* **FFmpeg 8.0+ for H.265 and resolution changes.** TikTok sends H.265 in FLV with legacy codec id 12; FFmpeg reads that only from 8.0 on. `tlr` therefore prefers an H.264 rendition when the live offers both and warns on H.265 streams under older FFmpeg (upstream tiktok-live-recorder #508). A live that changes resolution mid-stream is another FFmpeg 8.0 fix (#505): with 7.x `-c copy` can write a single codec configuration, so frames after the change decode as garbage in every player.
 * `-mode followers` (all followed accounts) does not exist here — that would need cookies, Sec-UID pagination and one process per account. For several accounts: one process each.
 * No Telegram upload. Instead, process the file from the `-output` directory afterwards (e.g. `inotifywait` + `rclone`).
 * No auto-update, no self-installation of dependencies.

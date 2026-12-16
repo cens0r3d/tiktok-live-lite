@@ -71,6 +71,19 @@ STATUS_LIVE = (2, 3)
 # retrying it produced an endless "check failed" series.
 ROOM_GONE = 4003255
 
+# A connection that lasted at least this long carried real recording time and
+# must not count toward the reconnect budget: TikTok's CDN closes healthy
+# connections mid-live all the time (upstream tiktok-live-recorder #496).
+QUICK_CLOSE_SECONDS = 5.0
+
+# A stall that recovers on its own is progress, not a failure — log it once it
+# lasted this long so the stall timeout can be judged from real data (#496).
+STALL_LOG_SECONDS = 5.0
+
+# FFmpeg reads TikTok's H.265 in FLV (legacy codec id 12) only from 8.0 on;
+# older versions cannot demux such a stream (upstream #508).
+FFMPEG_HEVC_MAJOR = 8
+
 DEFAULT_HEADERS = {
     "User-Agent": UA,
     "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
@@ -215,16 +228,35 @@ class Http:
         raise Retryable(str(last) if last else "request failed")
 
     def get_json(self, url: str, timeout: float = 15.0, tries: int = 3) -> dict:
-        """GET + parse JSON. A non-JSON body is a retryable condition, not a crash."""
-        text = self.get_text(url, timeout=timeout, tries=tries)
-        try:
-            data = json.loads(text)
-        except ValueError:
-            snippet = text[:120].replace("\n", " ")
-            raise Retryable(f"non-JSON response ({snippet!r})") from None
-        if not isinstance(data, dict):
-            raise Retryable("unexpected JSON shape")
-        return data
+        """GET + parse JSON. A non-JSON body is a retryable condition, not a crash.
+
+        The JSON parse sits inside the retry loop: a single HTML/captcha page
+        or truncated body must not fail the whole call, it gets another try
+        like any network hiccup (upstream tiktok-live-recorder #492).
+        """
+        last: Exception | None = None
+        for attempt in range(1, tries + 1):
+            try:
+                text = self.get_text(url, timeout=timeout, tries=1)
+            except Retryable as e:
+                last = e
+            else:
+                try:
+                    data = json.loads(text)
+                except ValueError:
+                    snippet = text[:120].replace("\n", " ")
+                    last = Retryable(f"non-JSON response ({snippet!r})")
+                else:
+                    if isinstance(data, dict):
+                        return data
+                    last = Retryable("unexpected JSON shape")
+            if attempt < tries:
+                delay = 0.6 * (2 ** (attempt - 1)) + random.uniform(0, 0.4)
+                Log.debug(f"retry {attempt}/{tries - 1} in {delay:.1f}s ({last})")
+                time.sleep(delay)
+        if isinstance(last, Blocked):
+            raise last
+        raise Retryable(str(last) if last else "request failed")
 
 
 # --------------------------------------------------------------------------- #
@@ -239,6 +271,7 @@ class Stream:
     bitrate: int        # bits/s, 0 when unknown
     resolution: str
     is_video: bool
+    codec: str = ""     # sdk_params VCodec, lowercase ("h264", "h265"), "" unknown
 
     def describe(self) -> str:
         if not self.is_video:
@@ -329,7 +362,11 @@ def _parse_stream_object(obj: dict) -> list[Stream]:
                 params = raw_params
             resolution = str(params.get("resolution") or "")
             bitrate = _first_int(params.get("vbitrate"), params.get("v_rtbitrate"))
-            is_video = bool(resolution) and "only_audio" not in url
+            codec = str(params.get("VCodec") or "").lower()
+            # The audio variant is marked by only_audio=1 in its URL; a video
+            # stream may omit sdk_params resolution, so that field must not be
+            # what decides "is this video?".
+            is_video = "only_audio" not in url
             label = str(key)
             out.append(
                 Stream(
@@ -338,6 +375,7 @@ def _parse_stream_object(obj: dict) -> list[Stream]:
                     bitrate=bitrate,
                     resolution=resolution,
                     is_video=is_video,
+                    codec=codec,
                 )
             )
     # best quality first; the backup CDN stays reachable as a fallback
@@ -392,12 +430,12 @@ class Resolver:
 
     # -- source 1: signed api (works without cookies, returns both room + urls)
     def _from_signed(self, user: str) -> Live:
-        try:
-            sign = self.http.get_json(
-                f"{SIGN_API}?unique_id={urllib.parse.quote(user)}", tries=2
-            )
-        except Retryable as e:
-            raise Blocked(f"signing service: {e}") from None
+        # A failing signing service is a transient upstream hiccup, not a
+        # block: leave it Retryable so the page fallback runs and the error
+        # says what actually happened.
+        sign = self.http.get_json(
+            f"{SIGN_API}?unique_id={urllib.parse.quote(user)}", tries=2
+        )
 
         path = sign.get("signed_path")
         if not path:
@@ -733,8 +771,13 @@ class Recording:
                 if target.exists():
                     cur = target.stat().st_size
                     if cur != size:
+                        now = time.time()
+                        if size > 0 and now - last_change >= STALL_LOG_SECONDS:
+                            Log.info(
+                                f"no data for {now - last_change:.0f}s, then the stream resumed"
+                            )
                         size = cur
-                        last_change = time.time()
+                        last_change = now
                 if time.time() - last_change > self.cfg.stall_timeout:
                     Log.warn(f"no data for {self.cfg.stall_timeout}s — reconnecting")
                     self._stop_ffmpeg(hard=True)
@@ -780,15 +823,28 @@ class Recording:
             # cannot confirm -> do not kill a healthy recording
             return True
 
+    def _warn_if_h265(self) -> None:
+        if self.stream.codec != "h265":
+            return
+        major = ffmpeg_major_version(self.cfg.ffmpeg)
+        if major is not None and major < FFMPEG_HEVC_MAJOR:
+            Log.warn(
+                f"this live offers H.265 (FLV codec id 12) and FFmpeg {major} "
+                f"cannot read it — upgrade to FFmpeg {FFMPEG_HEVC_MAJOR}+ or "
+                "pick an h264 quality"
+            )
+
     # -- whole recording ----------------------------------------------------
     def run(self) -> Path | None:
         Log.info(f"@{self.live.user} live — recording {self.stream.describe()}")
+        self._warn_if_h265()
         Log.info("[Ctrl-C once to stop cleanly, twice to abort]")
         index = 1
         failures = 0
         while not self.stop.is_set() and not self.hard_stop.is_set():
             if self.cfg.duration and time.time() - self.started >= self.cfg.duration:
                 break
+            seg_started = time.monotonic()
             try:
                 retry, reason = self._segment(index)
             except Exception as exc:  # noqa: BLE001 - a crash must not swallow the recording
@@ -797,7 +853,14 @@ class Recording:
                 retry, reason = True, "crash"
             if not retry:
                 break
-            failures += 1
+            # Only a streak of short-lived connections eats the reconnect
+            # budget. A connection that ran for a while carried real recording
+            # time — the CDN closes healthy streams mid-live regularly — and
+            # resets the streak instead of counting as a failure (#496).
+            if time.monotonic() - seg_started >= QUICK_CLOSE_SECONDS:
+                failures = 0
+            else:
+                failures += 1
             if failures > self.cfg.max_reconnects:
                 Log.error(f"giving up after {failures} failed reconnects")
                 break
@@ -808,6 +871,7 @@ class Recording:
                 if fresh.streams:
                     self.stream = self.cfg.pick(fresh.streams)
                     self.live = fresh
+                    self._warn_if_h265()
             except Offline:
                 Log.info("user went offline")
                 break
@@ -909,6 +973,26 @@ def remux(ffmpeg: str, src: Path, target: Path, bitrate: str | None, audio_only:
     return _has_stream(ffmpeg.replace("ffmpeg", "ffprobe"), target, audio_only)
 
 
+_FFMPEG_MAJOR: dict[str, int | None] = {}
+
+
+def ffmpeg_major_version(binary: str) -> int | None:
+    """Major version of the ffmpeg binary, None when it cannot be determined."""
+    if binary in _FFMPEG_MAJOR:
+        return _FFMPEG_MAJOR[binary]
+    major: int | None = None
+    try:
+        res = subprocess.run([binary, "-version"], capture_output=True, timeout=10)
+        text = (res.stdout or b"").decode("utf-8", "replace")
+        m = re.search(r"ffmpeg version n?(\d+)\.", text)
+        if m:
+            major = int(m.group(1))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        major = None
+    _FFMPEG_MAJOR[binary] = major
+    return major
+
+
 def _has_stream(ffprobe: str, path: Path, audio_only: bool) -> bool:
     probe = shutil.which(ffprobe) or ffprobe
     try:
@@ -956,7 +1040,19 @@ class Config:
     cookie_header: str = ""
 
     def pick(self, streams: list[Stream]) -> Stream:
-        pool = [s for s in streams if s.is_video] or streams
+        videos = [s for s in streams if s.is_video]
+        if not videos and not self.audio_only:
+            # The payload keeps an "ao" variant as last resort, but recording
+            # it produces a file without a picture (upstream #471). Refuse with
+            # a clear message instead of silently writing an .mp4 with no video.
+            raise TlrError(
+                "TikTok only delivered audio-only stream urls — this live has no "
+                "video stream (use --audio-only to record sound only)"
+            )
+        # FFmpeg < 8.0 cannot demux TikTok's HEVC-in-FLV (upstream #508): take
+        # H.264 when both codecs are offered, keep H.265 as the fallback.
+        playable = [s for s in videos if s.codec != "h265"]
+        pool = playable or videos or streams
         if not pool:
             raise TlrError("no usable stream url")
         q = (self.quality or "best").lower()
